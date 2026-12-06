@@ -1,24 +1,22 @@
 import SwiftUI
+import AppKit
 
 @main
 struct MP3JoinerApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .task {
+                    try? await Task.sleep(for: .seconds(4))
+                    UpdateChecker.shared.check(interactive: false)
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Zkontrolovat aktualizace...") {
-                    // Simple update check placeholder
-                    DispatchQueue.main.async {
-                        let alert = NSAlert()
-                        alert.messageText = "Kontrola aktualizací"
-                        alert.informativeText = "Funkce automatických aktualizací bude implementována v příští verzi."
-                        alert.addButton(withTitle: "OK")
-                        alert.runModal()
-                    }
+                    UpdateChecker.shared.check(interactive: true)
                 }
                 .keyboardShortcut("u", modifiers: [.command])
             }

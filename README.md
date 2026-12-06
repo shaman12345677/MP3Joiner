@@ -8,7 +8,7 @@
 - **Drag & Drop** - přetahování souborů z Finderu
 - **Seřazování** - šipkami nahoru/dolů s výběrem souboru
 - **Vlastní ikona** - profesionální vzhled
-- **Automatické aktualizace** - připraveno pro Sparkle
+- **Automatické aktualizace** z veřejného GitHub Releases (`shaman12345677/MP3Joiner`)
 
 ## 🚀 Instalace
 
