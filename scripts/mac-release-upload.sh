@@ -146,16 +146,30 @@ if ! command -v gh >/dev/null; then
 fi
 
 REMOTE_HAS_SUMS=0
+RELEASE_EXISTS=0
 if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-  if gh release view "${TAG}" --repo "${REPO}" --json assets \
-    --jq '.assets[].name' 2>/dev/null | grep -qx 'SHA256SUMS'; then
+  RELEASE_EXISTS=1
+fi
+
+if [[ "${RELEASE_EXISTS}" -eq 1 ]]; then
+  # Seznam assetů musí projít — při chybě NEhádej „žádné SUMS“ (to by clobber smazal hashe).
+  ASSET_LIST="$(mktemp)"
+  if ! gh release view "${TAG}" --repo "${REPO}" --json assets \
+    --jq '.assets[].name' > "${ASSET_LIST}"; then
+    echo "Chyba: nejde načíst assety release ${TAG} — upload přerušen (ochrana SHA256SUMS)." >&2
+    rm -f "${ASSET_LIST}"
+    exit 1
+  fi
+  if grep -qx 'SHA256SUMS' "${ASSET_LIST}"; then
     REMOTE_HAS_SUMS=1
   fi
+  rm -f "${ASSET_LIST}"
+
   if [[ "${REMOTE_HAS_SUMS}" -eq 1 ]]; then
     # Bez úspěšného downloadu NEclobberuj — jinak zmizí notarizované hashe.
     if ! gh release download "${TAG}" --repo "${REPO}" --pattern SHA256SUMS \
       --dir "${DIST_DIR}" --clobber; then
-      echo "Chyba: release má SHA256SUMS, ale stáhnout se nepovedlo — upload přerušen (ochrana před ztrátou hashů)." >&2
+      echo "Chyba: release má SHA256SUMS, ale stáhnout se nepovedlo — upload přerušen." >&2
       exit 1
     fi
     if [[ ! -s "${SUMS_PATH}" ]]; then
