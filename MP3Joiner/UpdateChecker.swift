@@ -41,7 +41,9 @@ final class UpdateChecker {
                     )
                 }
             } catch {
-                // Jasná chyba i při background checku — žádné tiché selhání.
+                // Jasná chyba i při background checku, pokud je novější release rozbitý
+                // (chybí SHA256SUMS / asset). Když už máme stejnou/novější verzi, lookup
+                // vrátí nil dřív, než se SHA kontroluje — žádný falešný alert při startu.
                 Self.alert(title: "Chyba aktualizace", text: error.localizedDescription)
             }
         }
@@ -114,20 +116,24 @@ enum UpdateEngine {
         let data = try await githubData(from: url, accept: "application/vnd.github+json")
         let release = try JSONDecoder().decode(Release.self, from: data)
 
+        // Nejdřív verze z tagu — když už máme stejnou/novější, nehlásíme chybějící SHA256SUMS.
+        let tagVersion = strip(release.tagName)
+        guard compare(currentVersion(), tagVersion) == .orderedAscending else { return nil }
+
         let hashes = try await loadSHA256Sums(from: release.assets)
         guard let asset = pick(release.assets) else {
             throw UpdateError.message(
-                "Release nemá vhodný macOS asset (očekávám notarizovaný .zip/.dmg, ideálně arm64)."
+                "Je dostupná verze \(tagVersion), ale release nemá vhodný macOS asset (notarizovaný .zip/.dmg, ideálně arm64)."
             )
         }
         try assertSafeAssetName(asset.name)
         guard let expected = hashes[asset.name] ?? hashes[asset.name.lowercased()] else {
             throw UpdateError.message(
-                "Release nemá SHA256SUMS pro asset \(asset.name). Nahraj SHA256SUMS k release."
+                "Je dostupná verze \(tagVersion), ale chybí SHA256SUMS pro \(asset.name)."
             )
         }
 
-        let version = version(in: asset.name) ?? strip(release.tagName)
+        let version = version(in: asset.name) ?? tagVersion
         guard compare(currentVersion(), version) == .orderedAscending else { return nil }
         guard let fileURL = URL(string: asset.browserDownloadURL) else {
             throw UpdateError.message("Neplatná download URL assetu.")
@@ -296,6 +302,7 @@ enum UpdateEngine {
         let usable = assets.filter { asset in
             let name = asset.name.lowercased()
             if name == "sha256sums" { return false }
+            if name.contains("ci-smoke") { return false }
             if name.hasSuffix(".blockmap") || name.hasSuffix(".yml") || name.hasSuffix(".yaml") {
                 return false
             }
