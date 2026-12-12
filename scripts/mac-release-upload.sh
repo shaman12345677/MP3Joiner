@@ -8,7 +8,7 @@
 #   ./scripts/mac-release-upload.sh 1.0.3
 #
 # Volitelné env:
-#   SKIP_NOTARIZE=1     — jen codesign; asset BEZ „-notarized“ (nepíše přes notarizovaný release)
+#   SKIP_NOTARIZE=1     — jen codesign; asset BEZ „-notarized“; SHA256SUMS se merge (nesmaže notarizované hashe)
 #   CODE_SIGN_IDENTITY  — default "Developer ID Application"
 #   TEAM_ID             — default 5VL45NGMHA
 #   APPLE_ID / APP_PASSWORD / TEAM_ID — pro notarytool (keychain profil lepší)
@@ -22,6 +22,7 @@ if [[ -z "${VERSION}" ]]; then
 fi
 VERSION="${VERSION#v}"
 TAG="v${VERSION}"
+REPO="shaman12345677/MP3Joiner"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -102,26 +103,81 @@ if [[ "${NOTARIZED}" -eq 1 ]]; then
   ditto -c -k --keepParent "${APP_PATH}" "${ZIP_PATH}"
 fi
 
-DMG_PATH="${DIST_DIR}/${DMG_NAME}"
+# DMG je volitelný — selhání podpisu nesmí zablokovat upload notarizovaného ZIPu.
+DMG_PATH=""
 if command -v hdiutil >/dev/null; then
-  echo "==> hdiutil DMG"
+  echo "==> hdiutil DMG (best-effort)"
   TMP_DMG="$(mktemp -d)/MP3Joiner"
+  CANDIDATE="${DIST_DIR}/${DMG_NAME}"
   mkdir -p "${TMP_DMG}"
   cp -R "${APP_PATH}" "${TMP_DMG}/"
   ln -sf /Applications "${TMP_DMG}/Applications"
-  hdiutil create -volname "MP3Joiner" -srcfolder "${TMP_DMG}" -ov -format UDZO "${DMG_PATH}"
-  codesign --force --timestamp --sign "${IDENTITY}" "${DMG_PATH}"
+  if hdiutil create -volname "MP3Joiner" -srcfolder "${TMP_DMG}" -ov -format UDZO "${CANDIDATE}" \
+    && codesign --force --timestamp --sign "${IDENTITY}" "${CANDIDATE}"; then
+    DMG_PATH="${CANDIDATE}"
+  else
+    echo "Varování: DMG create/codesign selhalo — pokračuji jen se ZIPem." >&2
+    rm -f "${CANDIDATE}"
+  fi
 fi
 
-echo "==> SHA256SUMS"
+echo "==> SHA256SUMS (merge s existujícím release, ať SKIP_NOTARIZE nesmaže notarizované hashe)"
+SUMS_PATH="${DIST_DIR}/SHA256SUMS"
+NEW_SUMS="$(mktemp)"
 (
   cd "${DIST_DIR}"
-  shasum -a 256 "${ZIP_NAME}" > SHA256SUMS
-  if [[ -f "${DMG_NAME}" ]]; then
-    shasum -a 256 "${DMG_NAME}" >> SHA256SUMS
+  shasum -a 256 "${ZIP_NAME}" > "${NEW_SUMS}"
+  if [[ -n "${DMG_PATH}" && -f "${DMG_PATH}" ]]; then
+    shasum -a 256 "${DMG_NAME}" >> "${NEW_SUMS}"
   fi
-  cat SHA256SUMS
 )
+
+EXISTING_SUMS="$(mktemp)"
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  echo "Varování: GITHUB_TOKEN je v env — unset před gh." >&2
+  unset GITHUB_TOKEN
+fi
+unset GH_TOKEN || true
+
+if command -v gh >/dev/null && gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+  if gh release download "${TAG}" --repo "${REPO}" --pattern SHA256SUMS --dir "${DIST_DIR}" --clobber 2>/dev/null; then
+    # Stáhl do DIST_DIR/SHA256SUMS — přesuň stranou před merge
+    if [[ -f "${SUMS_PATH}" ]]; then
+      mv "${SUMS_PATH}" "${EXISTING_SUMS}"
+    fi
+  fi
+fi
+
+# Merge: zachovej řádky z existujícího SUMS, jejichž filename není v NEW_SUMS; pak přidej NEW.
+python3 - "${EXISTING_SUMS}" "${NEW_SUMS}" "${SUMS_PATH}" <<'PY'
+import sys
+from pathlib import Path
+
+existing_path, new_path, out_path = map(Path, sys.argv[1:])
+
+def parse(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not path.is_file() or path.stat().st_size == 0:
+        return result
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0].lower(), parts[1].lstrip("*")
+        if len(digest) == 64:
+            result[name] = digest
+    return result
+
+merged = parse(existing_path)
+merged.update(parse(new_path))  # nové hashe přepíší jen stejná jména
+lines = [f"{digest}  {name}\n" for name, digest in sorted(merged.items())]
+out_path.write_text("".join(lines), encoding="utf-8")
+print(out_path.read_text(encoding="utf-8"), end="")
+PY
+rm -f "${NEW_SUMS}" "${EXISTING_SUMS}"
 
 echo "==> GitHub release ${TAG}"
 if ! command -v gh >/dev/null; then
@@ -129,28 +185,21 @@ if ! command -v gh >/dev/null; then
   exit 1
 fi
 
-if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-  echo "Varování: GITHUB_TOKEN je v env — pro upload použij: gh auth login && unset GITHUB_TOKEN" >&2
-  unset GITHUB_TOKEN
-fi
-unset GH_TOKEN || true
-
-if ! gh release view "${TAG}" --repo shaman12345677/MP3Joiner >/dev/null 2>&1; then
+if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
   gh release create "${TAG}" \
-    --repo shaman12345677/MP3Joiner \
+    --repo "${REPO}" \
     --title "MP3Joiner ${VERSION}" \
     --notes "Autoupdate: macOS arm64 build + SHA256SUMS (Gatekeeper: jen -notarized asset)."
 fi
 
-UPLOAD_FILES=("${DIST_DIR}/${ZIP_NAME}" "${DIST_DIR}/SHA256SUMS")
-if [[ -f "${DMG_PATH}" ]]; then
+UPLOAD_FILES=("${ZIP_PATH}" "${SUMS_PATH}")
+if [[ -n "${DMG_PATH}" && -f "${DMG_PATH}" ]]; then
   UPLOAD_FILES+=("${DMG_PATH}")
 fi
 
-# Bez --clobber na notarizované jméno při SKIP — jména se liší (viz SUFFIX).
 gh release upload "${TAG}" "${UPLOAD_FILES[@]}" \
-  --repo shaman12345677/MP3Joiner \
+  --repo "${REPO}" \
   --clobber
 
-echo "Hotovo. Release: https://github.com/shaman12345677/MP3Joiner/releases/tag/${TAG}"
+echo "Hotovo. Release: https://github.com/${REPO}/releases/tag/${TAG}"
 echo "Ověř v appce: menu → Zkontrolovat aktualizace… (běžící app musí být < ${VERSION})."
