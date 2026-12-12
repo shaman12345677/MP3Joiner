@@ -25,19 +25,24 @@ jobs:
 
     - name: Create ZIP
       run: |
+        set -euo pipefail
         cd build/Build/Products/Release
-        zip -r MP3Joiner-${{ github.ref_name }}.zip MP3Joiner.app
+        # Sjednoť název s install.sh: vždy bez prefixu „v“ (tag v1.0.2 → MP3Joiner-1.0.2.zip)
+        REF="${{ github.ref_name }}"
+        VERSION="${REF#v}"
+        zip -r "MP3Joiner-${VERSION}.zip" MP3Joiner.app
+        echo "ASSET_NAME=MP3Joiner-${VERSION}.zip" >> "$GITHUB_ENV"
 
     - name: Upload Release Asset
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: MP3Joiner-${{ github.ref_name }}
-        path: build/Build/Products/Release/MP3Joiner-${{ github.ref_name }}.zip
+        name: ${{ env.ASSET_NAME }}
+        path: build/Build/Products/Release/${{ env.ASSET_NAME }}
 
     - name: Create Release
       uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
       with:
-        files: build/Build/Products/Release/MP3Joiner-${{ github.ref_name }}.zip
+        files: build/Build/Products/Release/${{ env.ASSET_NAME }}
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

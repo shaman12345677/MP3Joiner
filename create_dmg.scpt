@@ -1,11 +1,12 @@
 -- MP3Joiner DMG Creation Script
--- Vytvoří profesionální DMG s pozadím a ikonami.
--- Cesty berou PROJECT_DIR z prostředí, jinak aktuální složku skriptu.
+-- Vyžaduje PROJECT_DIR (kořen repa) a ideálně BUILD_APP (cesta k .app).
+-- Příklad: PROJECT_DIR="$PWD" BUILD_APP="$PWD/build/Build/Products/Release/MP3Joiner.app" osascript create_dmg.scpt
 
 on projectRoot()
     set envRoot to do shell script "printf %s \"${PROJECT_DIR:-}\""
-    if envRoot is not "" then return envRoot
-    set envRoot to do shell script "pwd"
+    if envRoot is "" then
+        error "Nastavte PROJECT_DIR na kořen repozitáře MP3Joiner."
+    end if
     return envRoot
 end projectRoot
 
@@ -14,7 +15,6 @@ tell application "Finder"
     set tempFolder to (path to desktop as string) & "MP3Joiner_DMG"
     do shell script "mkdir -p " & quoted form of POSIX path of tempFolder
 
-    -- Očekávaná Release build cesta relativně k PROJECT_DIR / DerivedData přes BUILD_APP
     set appPath to do shell script "printf %s \"${BUILD_APP:-}\""
     if appPath is "" then
         set appPath to rootPath & "/build/Build/Products/Release/MP3Joiner.app"
@@ -40,7 +40,6 @@ tell application "Finder"
     set dmgPath to rootPath & "/MP3Joiner-1.0.0-professional.dmg"
     do shell script "hdiutil create -volname \"MP3Joiner\" -srcfolder " & quoted form of POSIX path of tempFolder & " -ov -format UDZO " & quoted form of dmgPath
 
-    -- Identita podpisu z CODE_SIGN_IDENTITY (bez hardcoded home cesty)
     set signIdentity to do shell script "printf %s \"${CODE_SIGN_IDENTITY:-Developer ID Application}\""
     do shell script "codesign --force --sign " & quoted form of signIdentity & " " & quoted form of dmgPath
 

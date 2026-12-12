@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import Foundation
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var selectedFiles: [URL] = []
@@ -243,7 +244,7 @@ struct ContentView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = [.mp3]
         
         if panel.runModal() == .OK {
             let accepted = panel.urls.filter(isSafeAudioInput)
@@ -257,11 +258,12 @@ struct ContentView: View {
     
     private func selectOutputPath() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = [.mp3]
         panel.nameFieldStringValue = "spojene_mp3.mp3"
         
-        if panel.runModal() == .OK {
-            outputPath = panel.url?.path ?? ""
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = url.startAccessingSecurityScopedResource()
+            outputPath = url.path
         }
     }
 

@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import Foundation
+import UniformTypeIdentifiers
 
 struct CustomButtonStyle: ButtonStyle {
     let isDisabled: Bool
@@ -251,6 +252,7 @@ struct ContentView: View {
         let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path ?? ""
         return documentsPath + "/spojene_mp3.mp3"
     }()
+    @State private var outputAccessURL: URL?
     @State private var isProcessing = false
     @State private var progress: Double = 0.0
     @State private var progressText = "Připravuji..."
@@ -412,7 +414,7 @@ struct ContentView: View {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = [.mp3]
         
         if panel.runModal() == .OK {
             let accepted = panel.urls.filter(isSafeAudioInput)
@@ -421,16 +423,22 @@ struct ContentView: View {
                 bookmarkedFiles.append(url)
             }
             selectedFiles.append(contentsOf: accepted)
+            if accepted.count < panel.urls.count {
+                progressText = "Přidány jen soubory .mp3 (\(accepted.count) z \(panel.urls.count))."
+            }
         }
     }
     
     private func selectOutputPath() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.audio]
+        panel.allowedContentTypes = [.mp3]
         panel.nameFieldStringValue = "spojene_mp3.mp3"
         
-        if panel.runModal() == .OK {
-            outputPath = panel.url?.path ?? ""
+        if panel.runModal() == .OK, let url = panel.url {
+            outputAccessURL?.stopAccessingSecurityScopedResource()
+            _ = url.startAccessingSecurityScopedResource()
+            outputAccessURL = url
+            outputPath = url.path
         }
     }
     
@@ -527,7 +535,8 @@ struct ContentView: View {
             arguments.append(contentsOf: ["-c:a", "libmp3lame", "-b:a", "128k"])
         }
         
-        arguments.append(contentsOf: ["-y", outputPath])
+        let resolvedOutput = outputAccessURL?.path ?? outputPath
+        arguments.append(contentsOf: ["-y", resolvedOutput])
         
         // Run ffmpeg
         let process = Process()
@@ -574,7 +583,7 @@ struct ContentView: View {
                     self.progress = 100.0
                     self.progressText = "Dokončeno!"
                     self.showOpenFileButton = true
-                    self.outputFileURL = URL(fileURLWithPath: self.outputPath)
+                    self.outputFileURL = self.outputAccessURL ?? URL(fileURLWithPath: self.outputPath)
                 } else {
                     self.isProcessing = false
                     self.progressText = "Chyba při spojování souborů (kód: \(process.terminationStatus))"
