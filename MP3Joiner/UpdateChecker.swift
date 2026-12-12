@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -18,13 +19,16 @@ final class UpdateChecker {
             do {
                 guard let offer = try await UpdateEngine.lookup(repo: repo) else {
                     if interactive {
-                        Self.alert(title: "Aktualizace", text: "Máš nejnovější verzi \(UpdateEngine.currentVersion()).")
+                        Self.alert(
+                            title: "Aktualizace",
+                            text: "Máš nejnovější verzi \(UpdateEngine.currentVersion())."
+                        )
                     }
                     return
                 }
                 let install = Self.confirm(
                     title: "Dostupná aktualizace",
-                    text: "Je dostupná verze \(offer.version). Stáhnout a nainstalovat?"
+                    text: "Je dostupná verze \(offer.version) (\(offer.name)). Stáhnout a nainstalovat?"
                 )
                 if install {
                     let delivered = try await Task.detached(priority: .userInitiated) {
@@ -33,13 +37,12 @@ final class UpdateChecker {
                     NSWorkspace.shared.activateFileViewerSelecting([delivered])
                     Self.alert(
                         title: "Aktualizace připravena",
-                        text: "Verze \(offer.version) je ověřená (codesign/Gatekeeper). Přetáhněte \(delivered.lastPathComponent) do Applications a nahraďte stávající aplikaci."
+                        text: "Verze \(offer.version) ověřena (SHA-256 + codesign/Gatekeeper). Přetáhněte \(delivered.lastPathComponent) do Applications."
                     )
                 }
             } catch {
-                if interactive {
-                    Self.alert(title: "Chyba aktualizace", text: error.localizedDescription)
-                }
+                // Jasná chyba i při background checku — žádné tiché selhání.
+                Self.alert(title: "Chyba aktualizace", text: error.localizedDescription)
             }
         }
     }
@@ -62,7 +65,7 @@ final class UpdateChecker {
     }
 }
 
-/// Heavy I/O and process work — never call from the main actor.
+/// Heavy I/O — never call from the main actor.
 enum UpdateEngine {
     static let expectedTeamID = "5VL45NGMHA"
     static let expectedBundleID = "com.mp3joiner.app"
@@ -77,6 +80,7 @@ enum UpdateEngine {
         let version: String
         let url: URL
         let name: String
+        let sha256: String
     }
 
     private struct Release: Decodable {
@@ -106,31 +110,37 @@ enum UpdateEngine {
             throw UpdateError.message("Neplatná adresa release.")
         }
         try assertAllowedHost(url)
-        var request = URLRequest(url: url)
-        request.setValue("mp3joiner", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200 else { throw UpdateError.message("GitHub odpověděl \(code).") }
+
+        let data = try await githubData(from: url, accept: "application/vnd.github+json")
         let release = try JSONDecoder().decode(Release.self, from: data)
-        guard let asset = pick(release.assets) else { return nil }
+
+        let hashes = try await loadSHA256Sums(from: release.assets)
+        guard let asset = pick(release.assets) else {
+            throw UpdateError.message(
+                "Release nemá vhodný macOS asset (očekávám notarizovaný .zip/.dmg, ideálně arm64)."
+            )
+        }
         try assertSafeAssetName(asset.name)
+        guard let expected = hashes[asset.name] ?? hashes[asset.name.lowercased()] else {
+            throw UpdateError.message(
+                "Release nemá SHA256SUMS pro asset \(asset.name). Nahraj SHA256SUMS k release."
+            )
+        }
+
         let version = version(in: asset.name) ?? strip(release.tagName)
         guard compare(currentVersion(), version) == .orderedAscending else { return nil }
-        guard let fileURL = URL(string: asset.browserDownloadURL) else { return nil }
+        guard let fileURL = URL(string: asset.browserDownloadURL) else {
+            throw UpdateError.message("Neplatná download URL assetu.")
+        }
         try assertAllowedHost(fileURL)
-        return Offer(version: version, url: fileURL, name: asset.name)
+        return Offer(version: version, url: fileURL, name: asset.name, sha256: expected)
     }
 
     static func install(_ offer: Offer) async throws -> URL {
         try assertAllowedHost(offer.url)
         try assertSafeAssetName(offer.name)
 
-        var request = URLRequest(url: offer.url)
-        request.setValue("mp3joiner", forHTTPHeaderField: "User-Agent")
-        // async download keeps the temp file until we move it (unlike downloadTask + wait).
-        let (file, response) = try await URLSession.shared.download(for: request)
-
+        let (file, response) = try await githubDownload(from: offer.url)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             throw UpdateError.message("Stažení selhalo (HTTP \(code)).")
@@ -150,30 +160,172 @@ enum UpdateEngine {
         }
         try FileManager.default.moveItem(at: file, to: package)
 
+        let actual = try sha256Hex(of: package)
+        guard actual.caseInsensitiveCompare(offer.sha256) == .orderedSame else {
+            throw UpdateError.message(
+                "SHA-256 nesedí.\nOčekáváno: \(offer.sha256)\nSpočteno: \(actual)"
+            )
+        }
+
         let source = try unpackedApp(package, workspace: work)
         try assertPathInside(source, workspace: work)
         try verifyCodeSignature(of: source)
         return try deliverVerifiedApp(source, version: offer.version)
     }
 
-    private static func pick(_ assets: [Asset]) -> Asset? {
-        let usable = assets.filter { asset in
-            let name = asset.name.lowercased()
-            if name.hasSuffix(".blockmap") || name.hasSuffix(".yml") || name.hasSuffix(".yaml") { return false }
-            if name.contains("win") || name.hasSuffix(".exe") { return false }
-            if name.contains("professional") { return false }
-            // Prefer ZIP: spolehlivější než DMG (hdiutil).
-            return name.hasSuffix(".zip") || name.hasSuffix(".dmg")
-        }
-        return usable.max { rank($0.name) < rank($1.name) }
+    // MARK: - GitHub (public, bez ambient tokenu)
+
+    /// Nikdy neposílej ambientní GH_TOKEN/GITHUB_TOKEN — u veřejného repa způsobují 401.
+    private static func publicHeaders(accept: String) -> [String: String] {
+        [
+            "User-Agent": "MP3Joiner-UpdateCheck/1.0",
+            "Accept": accept,
+        ]
     }
 
-    private static func rank(_ name: String) -> Int {
+    private static func githubData(from url: URL, accept: String) async throws -> Data {
+        try assertAllowedHost(url)
+        var request = URLRequest(url: url)
+        for (key, value) in publicHeaders(accept: accept) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        // Explicitně bez Authorization (žádný ambient token).
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 401 || code == 403 {
+            // Retry anonymně ještě jednou (pro jistotu bez auth hlavičky).
+            var retry = URLRequest(url: url)
+            for (key, value) in publicHeaders(accept: accept) {
+                retry.setValue(value, forHTTPHeaderField: key)
+            }
+            retry.setValue(nil, forHTTPHeaderField: "Authorization")
+            let (retryData, retryResponse) = try await URLSession.shared.data(for: retry)
+            let retryCode = (retryResponse as? HTTPURLResponse)?.statusCode ?? 0
+            if retryCode == 401 || retryCode == 403 {
+                throw UpdateError.message(
+                    "GitHub auth selhala (HTTP \(retryCode)). Repozitář je veřejný — updater nepoužívá token. Zkontroluj síť / rate limit."
+                )
+            }
+            guard retryCode == 200 else {
+                throw UpdateError.message("GitHub odpověděl \(retryCode) při načítání release.")
+            }
+            return retryData
+        }
+        guard code == 200 else {
+            throw UpdateError.message("GitHub odpověděl \(code) při načítání release.")
+        }
+        return data
+    }
+
+    private static func githubDownload(from url: URL) async throws -> (URL, URLResponse) {
+        try assertAllowedHost(url)
+        var request = URLRequest(url: url)
+        for (key, value) in publicHeaders(accept: "application/octet-stream") {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+
+        do {
+            return try await URLSession.shared.download(for: request)
+        } catch {
+            // Některé URLSession chyby nevrátí HTTP kód — zkus ještě jednou čistě anonymně.
+            var retry = request
+            retry.setValue(nil, forHTTPHeaderField: "Authorization")
+            return try await URLSession.shared.download(for: retry)
+        }
+    }
+
+    private static func loadSHA256Sums(from assets: [Asset]) async throws -> [String: String] {
+        guard let sums = assets.first(where: { $0.name.uppercased() == "SHA256SUMS" }) else {
+            throw UpdateError.message(
+                "Release postrádá soubor SHA256SUMS. Bez něj update odmítám."
+            )
+        }
+        guard let url = URL(string: sums.browserDownloadURL) else {
+            throw UpdateError.message("Neplatná URL pro SHA256SUMS.")
+        }
+        try assertAllowedHost(url)
+        let data = try await githubData(from: url, accept: "application/octet-stream")
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw UpdateError.message("SHA256SUMS nejde přečíst jako text.")
+        }
+        let parsed = parseSHA256Sums(text)
+        guard !parsed.isEmpty else {
+            throw UpdateError.message("SHA256SUMS je prázdný nebo ve špatném formátu.")
+        }
+        return parsed
+    }
+
+    /// Formát: `hash  filename` nebo `hash *filename`
+    private static func parseSHA256Sums(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.split(whereSeparator: { $0.isWhitespace })
+            guard parts.count >= 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            guard hash.count == 64, hash.allSatisfy({ $0.isHexDigit }) else { continue }
+            var name = String(parts[1])
+            if name.hasPrefix("*") { name.removeFirst() }
+            result[name] = hash
+            result[name.lowercased()] = hash
+        }
+        return result
+    }
+
+    private static func sha256Hex(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1024 * 1024)
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Asset selection (macOS arm64)
+
+    private static func pick(_ assets: [Asset]) -> Asset? {
+        let arch = currentArch()
+        let usable = assets.filter { asset in
+            let name = asset.name.lowercased()
+            if name == "sha256sums" { return false }
+            if name.hasSuffix(".blockmap") || name.hasSuffix(".yml") || name.hasSuffix(".yaml") {
+                return false
+            }
+            if name.contains("win") || name.hasSuffix(".exe") { return false }
+            if name.contains("professional") { return false }
+            if name.contains("x86_64") || name.contains("x64") || name.contains("intel") {
+                if arch == "arm64" { return false }
+            }
+            return name.hasSuffix(".zip") || name.hasSuffix(".dmg")
+        }
+        return usable.max { rank($0.name, arch: arch) < rank($1.name, arch: arch) }
+    }
+
+    private static func currentArch() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
+    }
+
+    private static func rank(_ name: String, arch: String) -> Int {
         let lower = name.lowercased()
         var score = 0
         if lower.hasSuffix(".zip") { score += 30 }
-        if lower.hasSuffix(".dmg") { score += 10 }
-        if lower.contains("notarized") { score += 5 }
+        if lower.hasSuffix(".dmg") { score += 20 }
+        if lower.contains("notarized") || lower.contains("notarised") { score += 15 }
+        if arch == "arm64", lower.contains("arm64") || lower.contains("aarch64") { score += 40 }
+        if arch == "x86_64", lower.contains("x86_64") || lower.contains("x64") { score += 40 }
+        if lower.contains("macos") || lower.contains("darwin") { score += 5 }
         if lower.contains("basic") { score += 2 }
         return score
     }
@@ -207,11 +359,12 @@ enum UpdateEngine {
         return .orderedSame
     }
 
+    // MARK: - Unpack / install
+
     private static func unpackedApp(_ package: URL, workspace: URL) throws -> URL {
         if package.pathExtension.lowercased() == "zip" {
             let dest = workspace.appendingPathComponent("unzipped", isDirectory: true)
             try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
-            // Safe extract: reject abs/.. paths and symlinks BEFORE writing anything.
             try safeExtractZip(package, to: dest)
             try assertExtractedTreeSafe(in: dest, workspace: dest)
             guard let app = findApp(in: dest) else {
@@ -237,7 +390,6 @@ enum UpdateEngine {
             throw UpdateError.message("V balíčku není MP3Joiner.app.")
         }
         try assertPathInside(app, workspace: mount)
-        // Copy off the mount before defer detaches.
         let copy = workspace.appendingPathComponent("MP3Joiner.app", isDirectory: true)
         if FileManager.default.fileExists(atPath: copy.path) {
             try FileManager.default.removeItem(at: copy)
@@ -250,11 +402,7 @@ enum UpdateEngine {
     }
 
     private static func findApp(in directory: URL) -> URL? {
-        // Prefer exact name anywhere; never return a random other .app.
-        if let exact = firstExactApp(named: "MP3Joiner.app", in: directory) {
-            return exact
-        }
-        return nil
+        firstExactApp(named: "MP3Joiner.app", in: directory)
     }
 
     private static func firstExactApp(named name: String, in directory: URL) -> URL? {
@@ -319,7 +467,6 @@ enum UpdateEngine {
     }
 
     private static func safeExtractZip(_ zip: URL, to destination: URL) throws {
-        // Python zipfile: odmítne symlinky a path traversal ještě před zápisem.
         let script = """
         import os, sys, zipfile
         src, dest = sys.argv[1], sys.argv[2]
@@ -343,7 +490,6 @@ enum UpdateEngine {
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with zf.open(info, 'r') as src_f, open(target, 'wb') as out_f:
                     out_f.write(src_f.read())
-                # Obnov Unix mode (včetně executable bitu pro Contents/MacOS).
                 perm = (info.external_attr >> 16) & 0o7777
                 if perm:
                     os.chmod(target, perm)
@@ -401,7 +547,9 @@ enum UpdateEngine {
                 arguments: ["--assess", "--type", "execute", "--verbose", app.path]
             )
         } catch {
-            throw UpdateError.message("Gatekeeper odmítl aktualizaci (chybí notarizace nebo důvěryhodný podpis).")
+            throw UpdateError.message(
+                "Gatekeeper odmítl aktualizaci (chybí notarizace nebo důvěryhodný podpis)."
+            )
         }
     }
 
@@ -415,7 +563,9 @@ enum UpdateEngine {
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw UpdateError.message("Příkaz \(executable.lastPathComponent) selhal (\(process.terminationStatus)).")
+            throw UpdateError.message(
+                "Příkaz \(executable.lastPathComponent) selhal (\(process.terminationStatus))."
+            )
         }
         return process.terminationStatus
     }
