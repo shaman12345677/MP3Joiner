@@ -221,11 +221,12 @@ struct FileListView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.black)
                 
-                TextField("název souboru", text: $outputPath)
-                    .textFieldStyle(.roundedBorder)
+                Text(outputPath.isEmpty ? "vyberte výstupní soubor" : URL(fileURLWithPath: outputPath).lastPathComponent)
                     .font(.system(size: 12))
-                    .foregroundColor(.black)
-                    .frame(maxWidth: 400)
+                    .foregroundColor(outputPath.isEmpty ? .gray : .black)
+                    .lineLimit(1)
+                    .frame(maxWidth: 400, alignment: .leading)
+                    .help(outputPath)
                 
                 Button(action: onSelectOutputPath) {
                     Image(systemName: "ellipsis")
@@ -236,6 +237,7 @@ struct FileListView: View {
                         .cornerRadius(4)
                 }
                 .buttonStyle(PlainButtonStyle())
+                .help("Vybrat výstupní soubor")
                 
                 Spacer()
             }
@@ -413,12 +415,12 @@ struct ContentView: View {
         panel.allowedContentTypes = [.audio]
         
         if panel.runModal() == .OK {
-            for url in panel.urls {
-                // Start accessing the file to get persistent access
+            let accepted = panel.urls.filter(isSafeAudioInput)
+            for url in accepted {
                 _ = url.startAccessingSecurityScopedResource()
                 bookmarkedFiles.append(url)
             }
-            selectedFiles.append(contentsOf: panel.urls)
+            selectedFiles.append(contentsOf: accepted)
         }
     }
     
@@ -442,20 +444,39 @@ struct ContentView: View {
     
     private func handleFileDrop(_ urls: [URL]) {
         for url in urls {
-            if url.pathExtension.lowercased() == "mp3" && !selectedFiles.contains(url) {
-                DispatchQueue.main.async {
-                    _ = url.startAccessingSecurityScopedResource()
-                    bookmarkedFiles.append(url)
-                    selectedFiles.append(url)
-                    print("Added file: \(url.lastPathComponent)")
-                }
+            guard isSafeAudioInput(url), !selectedFiles.contains(url) else { continue }
+            DispatchQueue.main.async {
+                _ = url.startAccessingSecurityScopedResource()
+                bookmarkedFiles.append(url)
+                selectedFiles.append(url)
+                print("Added file: \(url.lastPathComponent)")
             }
         }
+    }
+
+    private func isSafeAudioInput(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        let forbidden = CharacterSet.newlines.union(.controlCharacters)
+        guard url.pathExtension.lowercased() == "mp3" else { return false }
+        guard name.rangeOfCharacter(from: forbidden) == nil else { return false }
+        guard !url.path.contains("\0") else { return false }
+        return true
+    }
+
+    private func isSafeOutputPath(_ path: String) -> Bool {
+        let forbidden = CharacterSet.newlines.union(.controlCharacters)
+        guard !path.isEmpty, path.rangeOfCharacter(from: forbidden) == nil else { return false }
+        let url = URL(fileURLWithPath: path)
+        return url.pathExtension.lowercased() == "mp3"
     }
     
     
     private func joinFiles(useCopy: Bool) {
-        guard !selectedFiles.isEmpty, !outputPath.isEmpty else { return }
+        guard !selectedFiles.isEmpty, isSafeOutputPath(outputPath) else { return }
+        guard selectedFiles.allSatisfy(isSafeAudioInput) else {
+            progressText = "Neplatný vstupní soubor (název obsahuje zakázané znaky)."
+            return
+        }
         
         isProcessing = true
         progress = 0.0
@@ -469,27 +490,36 @@ struct ContentView: View {
             return
         }
         
-        // Create file list
-        let tempDir = FileManager.default.temporaryDirectory
-        let listFile = tempDir.appendingPathComponent("mp3list_\(Date().timeIntervalSince1970).txt")
+        // Copy inputs into a controlled temp dir and use concat -safe 1 (relative paths only).
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mp3joiner-work-\(UUID().uuidString)", isDirectory: true)
+        let listFile = workDir.appendingPathComponent("mp3list.txt")
         
         do {
-            let fileList = selectedFiles.map { file in
-                "file '\(file.path.replacingOccurrences(of: "'", with: "'\"'\"'"))'"
-            }.joined(separator: "\n")
-            
+            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            var relativeNames: [String] = []
+            for (index, file) in selectedFiles.enumerated() {
+                let name = String(format: "input_%04d.mp3", index)
+                let dest = workDir.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: file, to: dest)
+                relativeNames.append(name)
+            }
+            let fileList = relativeNames.map { "file '\($0)'" }.joined(separator: "\n")
             try fileList.write(to: listFile, atomically: true, encoding: .utf8)
             print("Created file list at: \(listFile.path)")
-            print("Selected files: \(selectedFiles.map { $0.path })")
         } catch {
             isProcessing = false
-            progressText = "Chyba při vytváření seznamu souborů: \(error.localizedDescription)"
+            progressText = "Chyba při přípravě souborů: \(error.localizedDescription)"
             print("Error creating file list: \(error)")
+            try? FileManager.default.removeItem(at: workDir)
             return
         }
         
-        // Build ffmpeg command
-        var arguments = ["-v", "info", "-f", "concat", "-safe", "0", "-i", listFile.path]
+        // Build ffmpeg command (-safe 1: only relative paths from the list file directory)
+        var arguments = ["-v", "info", "-f", "concat", "-safe", "1", "-i", listFile.path]
         
         if useCopy {
             arguments.append(contentsOf: ["-c", "copy"])
@@ -508,20 +538,16 @@ struct ContentView: View {
             isProcessing = false
             progressText = "ffmpeg nenalezen!"
             print("FFmpeg not found in any of the expected paths")
+            try? FileManager.default.removeItem(at: workDir)
             return
         }
         
         print("Using ffmpeg at: \(ffmpegURL.path)")
-        
-        // Debug: print command
         print("FFmpeg command: \(ffmpegURL.path) \(arguments.joined(separator: " "))")
-        print("File list content:")
-        if let content = try? String(contentsOf: listFile, encoding: .utf8) {
-            print(content)
-        }
         
         process.executableURL = ffmpegURL
         process.arguments = arguments
+        process.currentDirectoryURL = workDir
         
         let pipe = Pipe()
         process.standardError = pipe
@@ -538,10 +564,7 @@ struct ContentView: View {
         
         process.terminationHandler = { process in
             DispatchQueue.main.async {
-                // Clean up temp file
-                try? FileManager.default.removeItem(at: listFile)
-                
-                // Stop reading from pipe
+                try? FileManager.default.removeItem(at: workDir)
                 pipe.fileHandleForReading.readabilityHandler = nil
                 
                 print("FFmpeg process terminated with status: \(process.terminationStatus)")
@@ -591,6 +614,7 @@ struct ContentView: View {
             isProcessing = false
             progressText = "Chyba při spouštění ffmpeg: \(error.localizedDescription)"
             print("Error starting ffmpeg: \(error)")
+            try? FileManager.default.removeItem(at: workDir)
         }
     }
     
@@ -599,6 +623,7 @@ struct ContentView: View {
     }
     
     private func findFFmpegPath() -> URL? {
+        // Only allowlisted paths (must match entitlements temporary-exception).
         let possiblePaths = [
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",
@@ -606,38 +631,14 @@ struct ContentView: View {
         ]
         
         for path in possiblePaths {
-            if FileManager.default.fileExists(atPath: path) {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
                 print("Found ffmpeg at: \(path)")
                 return URL(fileURLWithPath: path)
             }
         }
         
-        print("FFmpeg not found in standard paths, trying which command...")
-        
-        // Try to find in PATH
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        process.arguments = ["ffmpeg"]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        do {
-            try process.run()
-            process.waitUntilExit()
-            
-            if process.terminationStatus == 0 {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    print("Found ffmpeg via which: \(path)")
-                    return URL(fileURLWithPath: path)
-                }
-            }
-        } catch {
-            print("Error running which command: \(error)")
-        }
-        
-        print("FFmpeg not found anywhere")
+        print("FFmpeg not found in allowlisted paths")
         return nil
     }
     

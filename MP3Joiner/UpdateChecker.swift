@@ -6,6 +6,16 @@ final class UpdateChecker {
     static let shared = UpdateChecker()
 
     private let repo = "shaman12345677/MP3Joiner"
+    /// Apple Developer Team ID used for codesign verification of updates.
+    private static let expectedTeamID = "5VL45NGMHA"
+    private static let expectedBundleID = "com.mp3joiner.app"
+    private static let allowedHosts: Set<String> = [
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+
     private var busy = false
 
     private init() {}
@@ -69,6 +79,7 @@ final class UpdateChecker {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
             throw UpdateError.message("Neplatná adresa release.")
         }
+        try assertAllowedHost(url)
         var request = URLRequest(url: url)
         request.setValue("mp3joiner", forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -77,9 +88,11 @@ final class UpdateChecker {
         guard code == 200 else { throw UpdateError.message("GitHub odpověděl \(code).") }
         let release = try JSONDecoder().decode(Release.self, from: data)
         guard let asset = pick(release.assets) else { return nil }
+        try assertSafeAssetName(asset.name)
         let version = version(in: asset.name) ?? strip(release.tagName)
         guard compare(currentVersion(), version) == .orderedAscending else { return nil }
         guard let fileURL = URL(string: asset.browserDownloadURL) else { return nil }
+        try assertAllowedHost(fileURL)
         return Offer(version: version, url: fileURL, name: asset.name)
     }
 
@@ -134,91 +147,228 @@ final class UpdateChecker {
     }
 
     private static func install(_ offer: Offer) async throws {
+        try assertAllowedHost(offer.url)
+        try assertSafeAssetName(offer.name)
+
         var request = URLRequest(url: offer.url)
         request.setValue("mp3joiner", forHTTPHeaderField: "User-Agent")
-        let (file, _) = try await URLSession.shared.download(for: request)
+        let (file, response) = try await URLSession.shared.download(for: request)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw UpdateError.message("Stažení selhalo (HTTP \(code)).")
+        }
+        if let finalURL = response.url {
+            try assertAllowedHost(finalURL)
+        }
+
         let work = FileManager.default.temporaryDirectory
             .appendingPathComponent("mp3joiner-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let package = work.appendingPathComponent(offer.name)
+        if FileManager.default.fileExists(atPath: package.path) {
+            try FileManager.default.removeItem(at: package)
+        }
         try FileManager.default.moveItem(at: file, to: package)
-        let source = try unpackedApp(package)
-        let target = Bundle.main.bundleURL
-        let mount = package.pathExtension.lowercased() == "dmg" ? source.deletingLastPathComponent() : nil
-        try launchReplacer(source: source, target: target, mount: mount)
-        NSApp.terminate(nil)
+
+        let source = try unpackedApp(package, workspace: work)
+        try assertPathInside(source, workspace: work)
+        try verifyCodeSignature(of: source)
+
+        // Asistovaná instalace: po ověření podpisu připravíme .app do Downloads
+        // a necháme uživatele nahradit aplikaci (bez rm -rf na Bundle.main / bez shell interpolace).
+        let delivered = try deliverVerifiedApp(source, version: offer.version)
+        if package.pathExtension.lowercased() == "dmg" {
+            let mount = source.deletingLastPathComponent()
+            _ = try? runProcess(
+                URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                arguments: ["detach", mount.path]
+            )
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([delivered])
+        Self.alert(
+            title: "Aktualizace připravena",
+            text: "Verze \(offer.version) je ověřená (codesign/Gatekeeper). Přetáhněte \(delivered.lastPathComponent) do Applications a nahraďte stávající aplikaci."
+        )
     }
 
-    private static func unpackedApp(_ package: URL) throws -> URL {
+    private static func deliverVerifiedApp(_ source: URL, version: String) throws -> URL {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dest = downloads.appendingPathComponent("MP3Joiner-\(version).app", isDirectory: true)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            try FileManager.default.removeItem(at: dest)
+        }
+        try runProcess(
+            URL(fileURLWithPath: "/usr/bin/ditto"),
+            arguments: [source.path, dest.path]
+        )
+        try verifyCodeSignature(of: dest)
+        return dest
+    }
+
+    private static func unpackedApp(_ package: URL, workspace: URL) throws -> URL {
         if package.pathExtension.lowercased() == "zip" {
-            let dest = package.deletingLastPathComponent().appendingPathComponent("unzipped", isDirectory: true)
+            let dest = workspace.appendingPathComponent("unzipped", isDirectory: true)
             try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
-            let unzip = Process()
-            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            unzip.arguments = ["-o", package.path, "-d", dest.path]
-            try unzip.run()
-            unzip.waitUntilExit()
-            guard unzip.terminationStatus == 0, let app = findApp(in: dest) else {
+            try runProcess(
+                URL(fileURLWithPath: "/usr/bin/unzip"),
+                arguments: ["-o", package.path, "-d", dest.path]
+            )
+            try assertNoZipSlip(in: dest, workspace: dest)
+            guard let app = findApp(in: dest) else {
                 throw UpdateError.message("V zipu není aplikace.")
             }
+            try assertPathInside(app, workspace: dest)
             return app
         }
-        let mount = package.deletingLastPathComponent().appendingPathComponent("mnt", isDirectory: true)
+
+        let mount = workspace.appendingPathComponent("mnt", isDirectory: true)
         try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
-        let attach = Process()
-        attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        attach.arguments = ["attach", package.path, "-nobrowse", "-readonly", "-mountpoint", mount.path]
-        try attach.run()
-        attach.waitUntilExit()
-        guard attach.terminationStatus == 0, let app = findApp(in: mount) else {
+        try runProcess(
+            URL(fileURLWithPath: "/usr/bin/hdiutil"),
+            arguments: ["attach", package.path, "-nobrowse", "-readonly", "-mountpoint", mount.path]
+        )
+        guard let app = findApp(in: mount) else {
             throw UpdateError.message("V balíčku není aplikace.")
         }
+        try assertPathInside(app, workspace: mount)
         return app
     }
 
     private static func findApp(in directory: URL) -> URL? {
         guard let items = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: nil
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
         ) else { return nil }
-        if let app = items.first(where: { $0.pathExtension == "app" }) { return app }
+
+        let apps = items.filter { $0.pathExtension == "app" }
+        if let exact = apps.first(where: { $0.lastPathComponent == "MP3Joiner.app" }) {
+            return exact
+        }
+        if let app = apps.first { return app }
         for item in items {
-            if let nested = findApp(in: item) { return nested }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue,
+               item.pathExtension != "app",
+               let nested = findApp(in: item) {
+                return nested
+            }
         }
         return nil
     }
 
-    private static func launchReplacer(source: URL, target: URL, mount: URL?) throws {
-        let script = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mp3joiner-update-\(UUID().uuidString).sh")
-        let mountArg = mount?.path ?? ""
-        let body = """
-        #!/bin/bash
-        PID="$1"
-        SRC="$2"
-        DST="$3"
-        MNT="$4"
-        while kill -0 "$PID" 2>/dev/null; do
-          sleep 0.4
-        done
-        sleep 0.8
-        rm -rf "$DST"
-        ditto "$SRC" "$DST"
-        if [ -n "$MNT" ]; then
-          diskutil eject "$MNT" >/dev/null 2>&1 || true
-        fi
-        open "$DST"
-        """
-        try body.write(to: script, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/bash")
-        shell.arguments = [
-            "-c",
-            "nohup /bin/bash \"\(script.path)\" \(ProcessInfo.processInfo.processIdentifier) \"\(source.path)\" \"\(target.path)\" \"\(mountArg)\" >/tmp/mp3joiner-update.log 2>&1 &",
-        ]
-        try shell.run()
-        shell.waitUntilExit()
+    // MARK: - Security helpers
+
+    private static func assertAllowedHost(_ url: URL) throws {
+        guard let host = url.host?.lowercased(), allowedHosts.contains(host) else {
+            throw UpdateError.message("Nedůvěryhodný hostitel aktualizace: \(url.host ?? "?")")
+        }
+        guard url.scheme?.lowercased() == "https" else {
+            throw UpdateError.message("Aktualizace musí jít přes HTTPS.")
+        }
+    }
+
+    private static func assertSafeAssetName(_ name: String) throws {
+        let forbidden = CharacterSet(charactersIn: "/\\:\0")
+            .union(.newlines)
+            .union(.controlCharacters)
+        if name.isEmpty || name.contains("..") || name.rangeOfCharacter(from: forbidden) != nil {
+            throw UpdateError.message("Neplatný název balíčku aktualizace.")
+        }
+        let lower = name.lowercased()
+        guard lower.hasSuffix(".zip") || lower.hasSuffix(".dmg") else {
+            throw UpdateError.message("Nepodporovaný typ balíčku aktualizace.")
+        }
+    }
+
+    private static func assertPathInside(_ path: URL, workspace: URL) throws {
+        let resolvedPath = path.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedWorkspace = workspace.resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolvedPath == resolvedWorkspace || resolvedPath.hasPrefix(resolvedWorkspace + "/") else {
+            throw UpdateError.message("Cesta aktualizace opouští pracovní adresář.")
+        }
+    }
+
+    private static func assertNoZipSlip(in directory: URL, workspace: URL) throws {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [.skipsPackageDescendants]
+        ) else { return }
+
+        while let item = enumerator.nextObject() as? URL {
+            try assertPathInside(item, workspace: workspace)
+        }
+    }
+
+    private static func verifyCodeSignature(of app: URL) throws {
+        try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--verify", "--deep", "--strict", app.path]
+        )
+
+        let details = try runProcessCapture(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["-dv", "--verbose=2", app.path]
+        )
+        guard details.contains("TeamIdentifier=\(expectedTeamID)") else {
+            throw UpdateError.message("Aktualizace nemá očekávaný Team ID.")
+        }
+
+        if let bundle = Bundle(url: app),
+           let bundleID = bundle.bundleIdentifier,
+           bundleID != expectedBundleID {
+            throw UpdateError.message("Aktualizace má neočekávané bundle ID (\(bundleID)).")
+        }
+
+        // Prefer Gatekeeper assessment; allow Developer ID + notarized builds.
+        do {
+            try runProcess(
+                URL(fileURLWithPath: "/usr/sbin/spctl"),
+                arguments: ["--assess", "--type", "execute", "--verbose", app.path]
+            )
+        } catch {
+            throw UpdateError.message("Gatekeeper odmítl aktualizaci (chybí notarizace nebo důvěryhodný podpis).")
+        }
+    }
+
+    @discardableResult
+    private static func runProcess(_ executable: URL, arguments: [String]) throws -> Int32 {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.message("Příkaz \(executable.lastPathComponent) selhal (\(process.terminationStatus)).")
+        }
+        return process.terminationStatus
+    }
+
+    private static func runProcessCapture(_ executable: URL, arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        let out = Pipe()
+        let err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        try process.run()
+        process.waitUntilExit()
+        let data = err.fileHandleForReading.readDataToEndOfFile()
+            + out.fileHandleForReading.readDataToEndOfFile()
+        let text = String(data: data, encoding: .utf8) ?? ""
+        guard process.terminationStatus == 0 || !text.isEmpty else {
+            throw UpdateError.message("Příkaz \(executable.lastPathComponent) selhal.")
+        }
+        // codesign -dv writes to stderr and exits 0
+        if process.terminationStatus != 0 && !text.contains("TeamIdentifier=") {
+            throw UpdateError.message("Nepodařilo se přečíst podpis aktualizace.")
+        }
+        return text
     }
 
     private static func alert(title: String, text: String) {
