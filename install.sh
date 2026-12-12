@@ -64,28 +64,35 @@ if ! file "${ZIP_PATH}" | grep -qi 'zip'; then
   exit 1
 fi
 
-# Před rozbalením odmítni Zip Slip cesty
-if unzip -Z -1 "${ZIP_PATH}" | grep -E '(^/)|(^\.\./)|(/\.\./)' >/dev/null; then
-  echo "Chyba: ZIP obsahuje nebezpečné cesty." >&2
-  exit 1
-fi
-
 rm -rf "${EXTRACT_DIR}"
 mkdir -p "${EXTRACT_DIR}"
-echo "Rozbaluji do ${EXTRACT_DIR}..."
-unzip -o "${ZIP_PATH}" -d "${EXTRACT_DIR}" >/dev/null
-
-# Ověř, že nic neuniklo mimo extract dir (včetně symlinků)
-while IFS= read -r -d '' entry; do
-  resolved="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${entry}")"
-  case "${resolved}" in
-    "${EXTRACT_DIR}"|"${EXTRACT_DIR}"/*) ;;
-    *)
-      echo "Chyba: rozbalená cesta opouští cílový adresář: ${entry}" >&2
-      exit 1
-      ;;
-  esac
-done < <(find "${EXTRACT_DIR}" -print0)
+echo "Bezpečně rozbaluji do ${EXTRACT_DIR}..."
+# Odmítni abs/.. cesty a symlinky PŘED zápisem; extract entry-by-entry.
+python3 - "${ZIP_PATH}" "${EXTRACT_DIR}" <<'PY'
+import os, sys, zipfile
+src, dest = sys.argv[1], sys.argv[2]
+os.makedirs(dest, exist_ok=True)
+with zipfile.ZipFile(src) as zf:
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/")
+        parts = [p for p in name.split("/") if p not in ("", ".")]
+        if name.startswith("/") or any(p == ".." for p in parts):
+            raise SystemExit(f"unsafe path: {name}")
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise SystemExit(f"symlink forbidden: {name}")
+    root = os.path.realpath(dest)
+    for info in zf.infolist():
+        target = os.path.realpath(os.path.join(dest, info.filename))
+        if not (target == root or target.startswith(root + os.sep)):
+            raise SystemExit(f"escape: {info.filename}")
+        if info.is_dir() or info.filename.endswith("/"):
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(info, "r") as src_f, open(target, "wb") as out_f:
+            out_f.write(src_f.read())
+PY
 
 APP_PATH="$(find "${EXTRACT_DIR}" -name "${APP_NAME}.app" -type d | head -n1 || true)"
 if [[ -z "${APP_PATH}" ]]; then

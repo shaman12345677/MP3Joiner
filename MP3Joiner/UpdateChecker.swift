@@ -28,7 +28,7 @@ final class UpdateChecker {
                 )
                 if install {
                     let delivered = try await Task.detached(priority: .userInitiated) {
-                        try UpdateEngine.install(offer)
+                        try await UpdateEngine.install(offer)
                     }.value
                     NSWorkspace.shared.activateFileViewerSelecting([delivered])
                     Self.alert(
@@ -122,27 +122,14 @@ enum UpdateEngine {
         return Offer(version: version, url: fileURL, name: asset.name)
     }
 
-    static func install(_ offer: Offer) throws -> URL {
+    static func install(_ offer: Offer) async throws -> URL {
         try assertAllowedHost(offer.url)
         try assertSafeAssetName(offer.name)
 
         var request = URLRequest(url: offer.url)
         request.setValue("mp3joiner", forHTTPHeaderField: "User-Agent")
-        let semaphore = DispatchSemaphore(value: 0)
-        var downloadResult: Result<(URL, URLResponse), Error>!
-        let task = URLSession.shared.downloadTask(with: request) { file, response, error in
-            if let error {
-                downloadResult = .failure(error)
-            } else if let file, let response {
-                downloadResult = .success((file, response))
-            } else {
-                downloadResult = .failure(UpdateError.message("Stažení selhalo."))
-            }
-            semaphore.signal()
-        }
-        task.resume()
-        semaphore.wait()
-        let (file, response) = try downloadResult.get()
+        // async download keeps the temp file until we move it (unlike downloadTask + wait).
+        let (file, response) = try await URLSession.shared.download(for: request)
 
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
@@ -222,13 +209,10 @@ enum UpdateEngine {
 
     private static func unpackedApp(_ package: URL, workspace: URL) throws -> URL {
         if package.pathExtension.lowercased() == "zip" {
-            try assertZipEntriesSafe(package)
             let dest = workspace.appendingPathComponent("unzipped", isDirectory: true)
             try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
-            try runProcess(
-                URL(fileURLWithPath: "/usr/bin/unzip"),
-                arguments: ["-o", package.path, "-d", dest.path]
-            )
+            // Safe extract: reject abs/.. paths and symlinks BEFORE writing anything.
+            try safeExtractZip(package, to: dest)
             try assertExtractedTreeSafe(in: dest, workspace: dest)
             guard let app = findApp(in: dest) else {
                 throw UpdateError.message("V zipu není MP3Joiner.app.")
@@ -334,18 +318,36 @@ enum UpdateEngine {
         }
     }
 
-    private static func assertZipEntriesSafe(_ zip: URL) throws {
-        let listing = try runProcessCapture(
-            URL(fileURLWithPath: "/usr/bin/unzip"),
-            arguments: ["-Z", "-1", zip.path]
+    private static func safeExtractZip(_ zip: URL, to destination: URL) throws {
+        // Python zipfile: odmítne symlinky a path traversal ještě před zápisem.
+        let script = """
+        import os, sys, zipfile
+        src, dest = sys.argv[1], sys.argv[2]
+        os.makedirs(dest, exist_ok=True)
+        with zipfile.ZipFile(src) as zf:
+            for info in zf.infolist():
+                name = info.filename.replace('\\\\', '/')
+                parts = [p for p in name.split('/') if p not in ('', '.')]
+                if name.startswith('/') or any(p == '..' for p in parts):
+                    raise SystemExit('unsafe path: ' + name)
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise SystemExit('symlink forbidden: ' + name)
+            for info in zf.infolist():
+                target = os.path.realpath(os.path.join(dest, info.filename))
+                if not (target == os.path.realpath(dest) or target.startswith(os.path.realpath(dest) + os.sep)):
+                    raise SystemExit('escape: ' + info.filename)
+                if info.is_dir() or info.filename.endswith('/'):
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info, 'r') as src_f, open(target, 'wb') as out_f:
+                    out_f.write(src_f.read())
+        """
+        try runProcess(
+            URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", script, zip.path, destination.path]
         )
-        for raw in listing.split(whereSeparator: \.isNewline) {
-            let entry = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-            if entry.isEmpty { continue }
-            if entry.hasPrefix("/") || entry.hasPrefix("\\") || entry.contains("..") {
-                throw UpdateError.message("ZIP obsahuje nebezpečnou cestu (\(entry)).")
-            }
-        }
     }
 
     private static func assertExtractedTreeSafe(in directory: URL, workspace: URL) throws {
