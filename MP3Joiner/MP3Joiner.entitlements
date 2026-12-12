@@ -10,11 +10,5 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
-	<key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
-	<array>
-		<string>/opt/homebrew/bin/ffmpeg</string>
-		<string>/usr/local/bin/ffmpeg</string>
-		<string>/usr/bin/ffmpeg</string>
-	</array>
 </dict>
 </plist>

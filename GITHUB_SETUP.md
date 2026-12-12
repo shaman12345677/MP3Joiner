@@ -22,7 +22,7 @@
 
 ### 2. Připojte lokální repository k GitHub
 ```bash
-cd /Users/samekt/Documents/programovani/MP3JoinerSwiftProject
+cd /path/to/MP3Joiner
 git remote add origin https://github.com/YOUR_USERNAME/MP3Joiner.git
 git branch -M main
 git push -u origin main

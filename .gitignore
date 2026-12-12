@@ -25,6 +25,29 @@ DerivedData/
 
 # Sparkle
 Sparkle/
+Sparkle.tar.bz2
+Sparkle.tar.xz
+
+# Distribution binaries (keep in GitHub Releases, not git)
+*.dmg
+*.zip
+!Package.resolved
+
+# Secrets / signing material
+*.p12
+*.pem
+*.key
+*.cer
+*.cert
+*.mobileprovision
+*.provisionprofile
+.env
+.env.*
+!.env.example
+Secrets.xcconfig
+**/Secrets.xcconfig
+credentials*
+*credentials*
 
 # Temporary files
 *.tmp
