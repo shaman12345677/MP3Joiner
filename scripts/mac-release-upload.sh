@@ -133,18 +133,36 @@ NEW_SUMS="$(mktemp)"
 )
 
 EXISTING_SUMS="$(mktemp)"
+: > "${EXISTING_SUMS}"
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then
   echo "Varování: GITHUB_TOKEN je v env — unset před gh." >&2
   unset GITHUB_TOKEN
 fi
 unset GH_TOKEN || true
 
-if command -v gh >/dev/null && gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
-  if gh release download "${TAG}" --repo "${REPO}" --pattern SHA256SUMS --dir "${DIST_DIR}" --clobber 2>/dev/null; then
-    # Stáhl do DIST_DIR/SHA256SUMS — přesuň stranou před merge
-    if [[ -f "${SUMS_PATH}" ]]; then
-      mv "${SUMS_PATH}" "${EXISTING_SUMS}"
+if ! command -v gh >/dev/null; then
+  echo "gh CLI chybí — nainstaluj GitHub CLI a přihlas se: gh auth login" >&2
+  exit 1
+fi
+
+REMOTE_HAS_SUMS=0
+if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+  if gh release view "${TAG}" --repo "${REPO}" --json assets \
+    --jq '.assets[].name' 2>/dev/null | grep -qx 'SHA256SUMS'; then
+    REMOTE_HAS_SUMS=1
+  fi
+  if [[ "${REMOTE_HAS_SUMS}" -eq 1 ]]; then
+    # Bez úspěšného downloadu NEclobberuj — jinak zmizí notarizované hashe.
+    if ! gh release download "${TAG}" --repo "${REPO}" --pattern SHA256SUMS \
+      --dir "${DIST_DIR}" --clobber; then
+      echo "Chyba: release má SHA256SUMS, ale stáhnout se nepovedlo — upload přerušen (ochrana před ztrátou hashů)." >&2
+      exit 1
     fi
+    if [[ ! -s "${SUMS_PATH}" ]]; then
+      echo "Chyba: stažený SHA256SUMS je prázdný — upload přerušen." >&2
+      exit 1
+    fi
+    mv "${SUMS_PATH}" "${EXISTING_SUMS}"
   fi
 fi
 
@@ -180,16 +198,18 @@ PY
 rm -f "${NEW_SUMS}" "${EXISTING_SUMS}"
 
 echo "==> GitHub release ${TAG}"
-if ! command -v gh >/dev/null; then
-  echo "gh CLI chybí — nainstaluj GitHub CLI a přihlas se: gh auth login" >&2
-  exit 1
-fi
-
 if ! gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
   gh release create "${TAG}" \
     --repo "${REPO}" \
     --title "MP3Joiner ${VERSION}" \
     --notes "Autoupdate: macOS arm64 build + SHA256SUMS (Gatekeeper: jen -notarized asset)."
+fi
+
+# Po merge: pokud remote měl SUMS, výsledek musí obsahovat aspoň jeden dřívější notarizovaný hash
+# NEBO jen naše nové soubory při prvním uploadu — už ověřeno výše přes REMOTE_HAS_SUMS + download.
+if [[ "${REMOTE_HAS_SUMS}" -eq 1 && ! -s "${SUMS_PATH}" ]]; then
+  echo "Chyba: po merge je SHA256SUMS prázdný — upload přerušen." >&2
+  exit 1
 fi
 
 UPLOAD_FILES=("${ZIP_PATH}" "${SUMS_PATH}")
