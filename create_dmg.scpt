@@ -1,17 +1,27 @@
 -- MP3Joiner DMG Creation Script
--- Vyžaduje PROJECT_DIR (kořen repa) a ideálně BUILD_APP (cesta k .app).
+-- Preferuje PROJECT_DIR; jinak kořen = adresář tohoto skriptu (ne pwd).
+-- Volitelně BUILD_APP, VERSION, CODE_SIGN_IDENTITY.
 -- Příklad: PROJECT_DIR="$PWD" BUILD_APP="$PWD/build/Build/Products/Release/MP3Joiner.app" osascript create_dmg.scpt
 
 on projectRoot()
     set envRoot to do shell script "printf %s \"${PROJECT_DIR:-}\""
-    if envRoot is "" then
-        error "Nastavte PROJECT_DIR na kořen repozitáře MP3Joiner."
+    if envRoot is not "" then
+        return envRoot
     end if
-    return envRoot
+    -- Adresář .scpt souboru (spolehlivější než pwd).
+    set scriptPOSIX to do shell script "dirname " & quoted form of POSIX path of (path to me as alias)
+    return scriptPOSIX
 end projectRoot
+
+on releaseVersion()
+    set envVer to do shell script "printf %s \"${VERSION:-}\""
+    if envVer is not "" then return envVer
+    return "1.0.3"
+end releaseVersion
 
 tell application "Finder"
     set rootPath to my projectRoot()
+    set ver to my releaseVersion()
     set tempFolder to (path to desktop as string) & "MP3Joiner_DMG"
     do shell script "mkdir -p " & quoted form of POSIX path of tempFolder
 
@@ -37,11 +47,11 @@ tell application "Finder"
     set position of item "Applications" of dmgWindow to appsPosition
     close dmgWindow
 
-    set dmgPath to rootPath & "/MP3Joiner-1.0.0-professional.dmg"
+    set dmgPath to rootPath & "/MP3Joiner-" & ver & "-macos-arm64.dmg"
     do shell script "hdiutil create -volname \"MP3Joiner\" -srcfolder " & quoted form of POSIX path of tempFolder & " -ov -format UDZO " & quoted form of dmgPath
 
     set signIdentity to do shell script "printf %s \"${CODE_SIGN_IDENTITY:-Developer ID Application}\""
-    do shell script "codesign --force --sign " & quoted form of signIdentity & " " & quoted form of dmgPath
+    do shell script "codesign --force --timestamp --sign " & quoted form of signIdentity & " " & quoted form of dmgPath
 
     do shell script "rm -rf " & quoted form of POSIX path of tempFolder
     display dialog "DMG soubor byl úspěšně vytvořen: " & dmgPath
