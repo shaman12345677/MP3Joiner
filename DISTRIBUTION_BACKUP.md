@@ -12,10 +12,14 @@
 - **Výhody**: Vždy funguje, přímé stažení
 - **Nevýhody**: Méně uživatelsky přívětivé
 
-### 3. 🔧 Install Script (automatické)
+### 3. 🔧 Install Script (poloautomatické)
 - **Soubor**: `install.sh`
-- **Použití**: `curl -sSL https://raw.githubusercontent.com/shaman12345677/MP3Joiner/main/install.sh | bash`
-- **Výhody**: Automatické stažení nejnovější verze
+- **Použití** (bezpečně — ne přes `curl | bash`):
+  1. Stáhněte `install.sh` z repozitáře
+  2. Prohlédněte obsah
+  3. Spusťte: `bash install.sh`
+- Skript ověří tag, ZIP, codesign Team ID a Gatekeeper assessment
+- **Výhody**: Automatické stažení + kontrola integrity
 
 ### 4. 🏠 Vlastní server (budoucí)
 - **Možnosti**: VPS, Cloudflare Pages, Netlify
@@ -43,11 +47,13 @@ https://shaman12345677.github.io/MP3Joiner/
 
 ### Backup URL pro stažení:
 ```bash
-# Přímé stažení nejnovější verze
-curl -L -o MP3Joiner.zip "https://github.com/shaman12345677/MP3Joiner/releases/latest/download/MP3Joiner-1.0.0.zip"
+# Přímé stažení konkrétní verze z Releases (poté ověřte codesign)
+curl -fsSL -o MP3Joiner.zip \
+  "https://github.com/shaman12345677/MP3Joiner/releases/latest/download/MP3Joiner-1.0.0.zip"
+codesign --verify --deep --strict MP3Joiner.app   # po rozbalení
 
-# Nebo použijte install script
-curl -sSL https://raw.githubusercontent.com/shaman12345677/MP3Joiner/main/install.sh | bash
+# Nebo bezpečně spusťte lokálně stažený install.sh
+bash install.sh
 ```
 
 ## 📊 Statistiky:
