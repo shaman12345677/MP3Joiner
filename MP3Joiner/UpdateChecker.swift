@@ -343,6 +343,10 @@ enum UpdateEngine {
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with zf.open(info, 'r') as src_f, open(target, 'wb') as out_f:
                     out_f.write(src_f.read())
+                # Obnov Unix mode (včetně executable bitu pro Contents/MacOS).
+                perm = (info.external_attr >> 16) & 0o7777
+                if perm:
+                    os.chmod(target, perm)
         """
         try runProcess(
             URL(fileURLWithPath: "/usr/bin/python3"),
