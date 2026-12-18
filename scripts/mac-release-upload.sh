@@ -4,8 +4,8 @@
 #
 # Použití:
 #   cd /path/to/MP3Joiner
-#   git checkout cursor/security-fixes-a8d0 && git pull
-#   ./scripts/mac-release-upload.sh 1.0.3
+#   git checkout cursor/app-icons-cd6d && git pull
+#   ./scripts/mac-release-upload.sh 1.0.4
 #
 # Volitelné env:
 #   SKIP_NOTARIZE=1     — jen codesign; asset BEZ „-notarized“; SHA256SUMS se merge (nesmaže notarizované hashe)
@@ -17,7 +17,7 @@ set -euo pipefail
 
 VERSION="${1:-}"
 if [[ -z "${VERSION}" ]]; then
-  echo "Usage: $0 <version>   např. $0 1.0.3" >&2
+  echo "Usage: $0 <version>   např. $0 1.0.4" >&2
   exit 1
 fi
 VERSION="${VERSION#v}"
